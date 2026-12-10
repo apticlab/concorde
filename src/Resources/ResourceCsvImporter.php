@@ -4,6 +4,7 @@ namespace Aptic\Concorde\Resources;
 
 use Carbon\Carbon;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Arr;
 use Illuminate\Validation\ValidationException;
 use Throwable;
 
@@ -95,7 +96,7 @@ class ResourceCsvImporter
                     throw ValidationException::withMessages([$column['columnName'] => ['The date does not match the required format.']]);
                 }
             }
-            $data[$column['field']] = $value;
+            Arr::set($data, $column['field'], $value);
         }
         return $data;
     }
