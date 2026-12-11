@@ -8,24 +8,20 @@ use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Laravel\Passport\Client;
+use Laravel\Passport\Passport;
 use ReflectionException;
 
 class LoginController extends Controller {
-  public function __construct() {
-    $this->client = DB::table('oauth_clients')
-         ->where("password_client", 1)
-         ->first();
-  }
-
   public function me() {
     $authUser = Auth::user();
 
     try {
-      $authUser = App::call("\App\Http\Controllers\CustomLoginController@me", [$authUser]);
+      $authUser = App::call("\App\Http\Controllers\CustomLoginController@me", ['authUser' => $authUser]);
     } catch (ReflectionException $re) {
       // Use defaults
     }
@@ -39,13 +35,15 @@ class LoginController extends Controller {
   }
 
   public function login(Request $request) {
-    $isFromWeb = $request->source ? $request->source == 'web' : false;
+    $credentials = $this->passwordGrantCredentials();
+    if ($credentials === null) {
+      abort(503, 'Login is temporarily unavailable.');
+    }
 
     $passportData = [
       "username" => $request->username,
       "password" => $request->password,
-      "client_id" => $this->client->id,
-      "client_secret" => $this->client->secret,
+      ...$credentials,
       "grant_type" => "password"
     ];
 
@@ -94,6 +92,43 @@ class LoginController extends Controller {
 
         return response($loginData, $loginResult);
     }
+  }
+
+  private function passwordGrantCredentials(): ?array
+  {
+    $provider = config('auth.guards.api.provider');
+    $model = Passport::client();
+    $connection = $model->getConnection();
+    $schema = $connection->getSchemaBuilder();
+    $clients = $model->newQuery()->where('revoked', false);
+
+    if ($schema->hasTable('concorde_password_grant_clients')) {
+      $managed = $connection->table('concorde_password_grant_clients')->where('provider', $provider)->first();
+      if ($managed) {
+        $client = $clients->where('provider', $provider)->find($managed->client_id);
+        if (!$client?->hasGrantType('password') || !$client->confidential()) {
+          return null;
+        }
+
+        return [
+          'client_id' => $client->getKey(),
+          'client_secret' => Crypt::decryptString($managed->encrypted_secret),
+        ];
+      }
+    }
+
+    if (!$schema->hasColumn($model->getTable(), 'password_client')) {
+      return null;
+    }
+
+    // Older installs stored the first-party password client's secret directly.
+    $legacy = $clients->where('password_client', true)
+      ->where(fn ($query) => $query->where('provider', $provider)->orWhereNull('provider'))
+      ->orderBy($model->getKeyName())->get()
+      ->first(fn (Client $client) => $client->hasGrantType('password')
+        && $client->confidential() && password_get_info($client->secret)['algo'] === null);
+
+    return $legacy ? ['client_id' => $legacy->getKey(), 'client_secret' => $legacy->secret] : null;
   }
 
   /*
